@@ -1,0 +1,180 @@
+---
+# Adds new master or worker nodes to an existing RKE2 cluster
+# Usage:
+#   Add new workers: ansible-playbook -i inventory/hosts.yml playbooks/rke2-add-nodes.yml --limit new_workers
+#   Add new masters: ansible-playbook -i inventory/hosts.yml playbooks/rke2-add-nodes.yml --limit new_masters
+
+- name: Get cluster join information from existing master
+  hosts: masters[0]
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Check if RKE2 server is running
+      systemd:
+        name: rke2-server.service
+      register: rke2_server_status
+
+    - name: Verify RKE2 server is active
+      assert:
+        that:
+          - rke2_server_status.status.ActiveState == "active"
+        fail_msg: "RKE2 server is not running on the master node. Cannot retrieve join token."
+
+    - name: Read cluster token
+      slurp:
+        src: /var/lib/rancher/rke2/server/node-token
+      register: cluster_token_raw
+      changed_when: false
+
+    - name: Set cluster join facts
+      set_fact:
+        cluster_join_token: "{{ cluster_token_raw.content | b64decode | trim }}"
+        cluster_server_url: "https://{{ ansible_host | default(ansible_facts['default_ipv4']['address']) }}:9345"
+
+- name: Prepare new nodes
+  hosts: masters:workers
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Ensure required packages are present
+      package:
+        name:
+          - curl
+          - ca-certificates
+        state: present
+
+    - name: Disable swap when enabled (required by RKE2)
+      when: ansible_facts['swaptotal_mb'] | default(0) > 0
+      block:
+        - name: Turn swap off
+          command: swapoff -a
+          changed_when: true
+
+        - name: Comment swap entries in fstab
+          replace:
+            path: /etc/fstab
+            regexp: '^([^#].*\s+swap\s+.*)$'
+            replace: '# \1'
+            backup: yes
+
+        - name: Refresh facts after disabling swap
+          ansible.builtin.setup:
+
+    - name: Verify swap is disabled
+      assert:
+        that:
+          - ansible_facts['swaptotal_mb'] | default(0) == 0
+        fail_msg: "Swap must be disabled on all nodes before joining RKE2 cluster."
+
+- name: Add new master nodes to cluster
+  hosts: masters
+  become: true
+  gather_facts: true
+  vars:
+    existing_master: "{{ groups['masters'][0] }}"
+  tasks:
+    - name: Skip if this is the existing master
+      meta: end_host
+      when: inventory_hostname == existing_master
+
+    - name: Get join information from existing master
+      set_fact:
+        join_token: "{{ hostvars[existing_master].cluster_join_token }}"
+        server_url: "{{ hostvars[existing_master].cluster_server_url }}"
+
+    - name: Create RKE2 config directory
+      file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 server config for new master
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0644"
+        content: |
+          server: "{{ server_url }}"
+          token: "{{ join_token }}"
+          write-kubeconfig-mode: "0644"
+          node-name: "{{ inventory_hostname }}"
+
+    - name: Check if RKE2 server is already installed
+      stat:
+        path: /usr/local/bin/rke2
+      register: rke2_binary
+
+    - name: Install RKE2 server
+      shell: curl -sfL https://get.rke2.io | sh -
+      when: not rke2_binary.stat.exists
+
+    - name: Enable and start rke2-server
+      systemd:
+        name: rke2-server.service
+        enabled: true
+        state: started
+
+    - name: Wait for rke2-server to be active
+      command: systemctl is-active rke2-server
+      register: rke2_server_active
+      retries: 20
+      delay: 6
+      until: rke2_server_active.stdout == "active"
+      changed_when: false
+
+    - name: Display success message
+      debug:
+        msg: "Master node {{ inventory_hostname }} successfully joined the cluster"
+
+- name: Add new worker nodes to cluster
+  hosts: workers
+  become: true
+  gather_facts: true
+  vars:
+    existing_master: "{{ groups['masters'][0] }}"
+  tasks:
+    - name: Get join information from existing master
+      set_fact:
+        join_token: "{{ hostvars[existing_master].cluster_join_token }}"
+        server_url: "{{ hostvars[existing_master].cluster_server_url }}"
+
+    - name: Create RKE2 config directory
+      file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 agent config for new worker
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0600"
+        content: |
+          server: "{{ server_url }}"
+          token: "{{ join_token }}"
+          node-name: "{{ inventory_hostname }}"
+
+    - name: Check if RKE2 agent is already installed
+      stat:
+        path: /usr/local/bin/rke2
+      register: rke2_binary
+
+    - name: Install RKE2 agent
+      shell: curl -sfL https://get.rke2.io | INSTALL_RKE2_TYPE="agent" sh -
+      when: not rke2_binary.stat.exists
+
+    - name: Enable and start rke2-agent
+      systemd:
+        name: rke2-agent.service
+        enabled: true
+        state: started
+
+    - name: Wait for rke2-agent to be active
+      command: systemctl is-active rke2-agent
+      register: rke2_agent_active
+      retries: 20
+      delay: 6
+      until: rke2_agent_active.stdout == "active"
+      changed_when: false
+
+    - name: Display success message
+      debug:
+        msg: "Worker node {{ inventory_hostname }} successfully joined the cluster"

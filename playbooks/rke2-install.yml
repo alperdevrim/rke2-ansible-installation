@@ -1,0 +1,207 @@
+---
+# Installs RKE2 server on masters and RKE2 agents on workers.
+- name: Prepare nodes for RKE2
+  hosts: all
+  become: true
+  gather_facts: true
+  vars: &rke2_defaults
+    rke2_primary_master: "{{ (groups['masters'] | default([])) | first }}"
+  pre_tasks:
+    - name: Ensure at least one master is defined
+      assert:
+        that:
+          - (groups['masters'] | default([])) | length > 0
+        fail_msg: "Define at least one host under the masters group in the inventory."
+      run_once: true
+
+  tasks:
+    - name: Ensure required packages are present
+      package:
+        name:
+          - curl
+          - ca-certificates
+        state: present
+
+    - name: Disable swap when enabled (required by RKE2)
+      when: ansible_facts['swaptotal_mb'] | default(0) > 0
+      block:
+        - name: Turn swap off
+          command: swapoff -a
+          changed_when: true
+
+        - name: Comment swap entries in fstab
+          replace:
+            path: /etc/fstab
+            regexp: '^([^#].*\s+swap\s+.*)$'
+            replace: '# \1'
+            backup: yes
+
+        - name: Refresh facts after disabling swap
+          ansible.builtin.setup:
+
+    - name: Verify swap is disabled
+      assert:
+        that:
+          - ansible_facts['swaptotal_mb'] | default(0) == 0
+        fail_msg: "Swap must be disabled on all nodes before installing RKE2."
+
+- name: Install RKE2 primary server
+  hosts: "{{ rke2_primary_master }}"
+  become: true
+  gather_facts: true
+  vars: *rke2_defaults
+  tasks:
+    - name: Create RKE2 config directory
+      file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 server config
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0644"
+        content: |
+          write-kubeconfig-mode: "0644"
+          node-name: "{{ inventory_hostname }}"
+
+    - name: Check if RKE2 server is already installed
+      stat:
+        path: /usr/local/bin/rke2
+      register: rke2_binary
+
+    - name: Install RKE2 server
+      shell: curl -sfL https://get.rke2.io | sh -
+      when: not rke2_binary.stat.exists
+
+    - name: Enable and start rke2-server
+      systemd:
+        name: rke2-server.service
+        enabled: true
+        state: started
+
+    - name: Wait for rke2-server to be active
+      command: systemctl is-active rke2-server
+      register: rke2_server_active
+      retries: 20
+      delay: 6
+      until: rke2_server_active.stdout == "active"
+      changed_when: false
+
+    - name: Read cluster token from primary
+      slurp:
+        src: /var/lib/rancher/rke2/server/node-token
+      register: rke2_server_token_raw
+      changed_when: false
+
+    - name: Share cluster join details
+      set_fact:
+        rke2_join_token: "{{ rke2_server_token_raw.content | b64decode | trim }}"
+        rke2_server_url: "https://{{ ansible_host | default(ansible_facts['default_ipv4']['address']) }}:9345"
+
+- name: Install additional RKE2 servers (if any)
+  hosts: "masters:!{{ rke2_primary_master }}"
+  become: true
+  gather_facts: true
+  vars: *rke2_defaults
+  pre_tasks:
+    - name: Ensure join data is available
+      assert:
+        that:
+          - hostvars[rke2_primary_master].rke2_join_token is defined
+          - hostvars[rke2_primary_master].rke2_server_url is defined
+        fail_msg: "Run the primary master play first to expose rke2_join_token and rke2_server_url."
+      run_once: true
+
+  tasks:
+    - name: Create RKE2 config directory
+      file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 server join config
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0644"
+        content: |
+          server: "{{ hostvars[rke2_primary_master].rke2_server_url }}"
+          token: "{{ hostvars[rke2_primary_master].rke2_join_token }}"
+          write-kubeconfig-mode: "0644"
+          node-name: "{{ inventory_hostname }}"
+
+    - name: Check if RKE2 server is already installed
+      stat:
+        path: /usr/local/bin/rke2
+      register: rke2_binary
+
+    - name: Install RKE2 server
+      shell: curl -sfL https://get.rke2.io | sh -
+      when: not rke2_binary.stat.exists
+
+    - name: Enable and start rke2-server
+      systemd:
+        name: rke2-server.service
+        enabled: true
+        state: started
+
+    - name: Wait for rke2-server to be active
+      command: systemctl is-active rke2-server
+      register: rke2_server_active
+      retries: 20
+      delay: 6
+      until: rke2_server_active.stdout == "active"
+      changed_when: false
+
+- name: Install RKE2 agent on workers
+  hosts: workers
+  become: true
+  gather_facts: true
+  vars: *rke2_defaults
+  pre_tasks:
+    - name: Ensure server token is available
+      assert:
+        that:
+          - hostvars[rke2_primary_master].rke2_join_token is defined
+          - hostvars[rke2_primary_master].rke2_server_url is defined
+        fail_msg: "Server token was not captured from the primary master play."
+      run_once: true
+
+  tasks:
+    - name: Create RKE2 config directory
+      file:
+        path: /etc/rancher/rke2
+        state: directory
+        mode: "0755"
+
+    - name: Write RKE2 agent config
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        mode: "0600"
+        content: |
+          server: "{{ hostvars[rke2_primary_master].rke2_server_url }}"
+          token: "{{ hostvars[rke2_primary_master].rke2_join_token }}"
+          node-name: "{{ inventory_hostname }}"
+
+    - name: Check if RKE2 agent is already installed
+      stat:
+        path: /usr/local/bin/rke2
+      register: rke2_binary
+
+    - name: Install RKE2 agent
+      shell: curl -sfL https://get.rke2.io | INSTALL_RKE2_TYPE="agent" sh -
+      when: not rke2_binary.stat.exists
+
+    - name: Enable and start rke2-agent
+      systemd:
+        name: rke2-agent.service
+        enabled: true
+        state: started
+
+    - name: Wait for rke2-agent to be active
+      command: systemctl is-active rke2-agent
+      register: rke2_agent_active
+      retries: 20
+      delay: 6
+      until: rke2_agent_active.stdout == "active"
+      changed_when: false
